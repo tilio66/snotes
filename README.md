@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.svg" alt="snotes" width="112">
+
 # snotes
 
 **Versioned backups of Samsung Notes on Windows, as real `.sdocx` files,<br>with change tracking down to the pen stroke.**
