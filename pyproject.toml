@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snotes"
+dynamic = ["version"]
+description = "Versioned backups of Samsung Notes on Windows, as real .sdocx files, with pen-stroke-level change tracking"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["samsung-notes", "backup", "sdocx", "windows", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Archiving :: Backup",
+]
+
+[project.urls]
+Homepage = "https://github.com/tilio66/snotes"
+Changelog = "https://github.com/tilio66/snotes/blob/main/CHANGELOG.md"
+
+[project.scripts]
+snotes = "snotes:main"
+
+[tool.setuptools]
+py-modules = ["snotes"]
+
+[tool.setuptools.dynamic]
+version = { attr = "snotes.VERSION" }

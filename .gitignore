@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+build/
+dist/
+*.egg-info/
+
+# Jamais de notes ni de données personnelles dans le dépôt
+*.sdocx
+*.sqlite
+*.tmp
+config.json
+resumes/
+_export_samsung_notes.json
+_journal_export.txt
+Test snotes/
+
+# Éditeurs
+.vscode/
+.idea/
+
+# Notes de travail privées, jamais publiées
+AUTONOMIE.md
+docs/PRIVE-*.md
