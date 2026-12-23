@@ -42,7 +42,7 @@ Needs Windows 10 or 11 with **Samsung Notes for Windows** synced with Samsung Cl
 
 On first run, `snotes` asks three questions (Enter keeps the value in brackets): the backup folder, the numbers of the folders to track (`tout` = all), and how many versions to keep per note (`0` = all).
 
-Without pipx or Git: download the ZIP (**Code > Download ZIP**), extract it, run `py snotes.py installer` in that folder, then open a new terminal.
+Without pipx or Git: download the ZIP (**Code > Download ZIP**), extract it, run `py snotes.py installer` in that folder, then open a new terminal. `installer` is untested with Python from the Microsoft Store: prefer [python.org](https://www.python.org/downloads/).
 
 > The interface is in French. Every command is explained in English below.
 
@@ -85,7 +85,7 @@ A change is **important** from 50 strokes, 5% of the note's handwriting or 100 t
 - Only notes already synced to the PC are visible.
 - Moving, resizing or recolouring existing strokes, images or shapes is **not detected**: it looks the same as the app's own rescaling. If that is all you changed, run `snotes sauver <note> --forcer`.
 - Typed text is compared using a plain-text cache on this PC (`%LOCALAPPDATA%\snotes`). On a new PC, some unchanged notes may be saved once more.
-- Scheduled backups show no window. Check them with `snotes auto statut`, or in `_journal_export.txt`.
+- Scheduled backups show no window. Check them with `snotes auto statut`, or in `_journal_export.txt` (in the backup folder, or in `%LOCALAPPDATA%\snotes` if the backup drive was missing).
 
 ## Uninstall
 

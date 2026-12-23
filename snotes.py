@@ -19,7 +19,7 @@ Lecture seule : snotes ne modifie jamais tes notes. Il n'écrase jamais une sauv
 que si tu limites le nombre de versions (snotes config --garder).
 """
 import argparse, collections, contextlib, datetime, difflib, glob, hashlib, io, json, os, re, shutil
-import sqlite3, string, struct, subprocess, sys, tempfile, time, traceback, zipfile
+import sqlite3, string, struct, subprocess, sys, tempfile, time, traceback, zipfile, zlib
 
 VERSION = "1.2.0"
 SIG = b"Document for S-Pen SDK"
@@ -333,7 +333,8 @@ def diff_texte(a, b):
         return 0, 0
     plus = moins = 0
     if max(len(a), len(b)) > 2000:                # au-delà, caractère par caractère prend des secondes : mot par mot
-        la, lb = re.findall(r"\S+\s*", a), re.findall(r"\S+\s*", b)
+        motif = r"\S+\s*" if max(len(a), len(b)) <= 20000 else r".+\n?"      # et au-delà de 20 000, ligne par ligne
+        la, lb = re.findall(motif, a), re.findall(motif, b)
         for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, la, lb, autojunk=False).get_opcodes():
             if op in ("replace", "delete"):
                 moins += sum(len(x) for x in la[i1:i2])
@@ -1073,7 +1074,7 @@ def cmd_sauver(ctx, filtre=None, forcer=False, importants=False):
                 raise RuntimeError("emplacement indisponible, nouvel essai à la prochaine sauvegarde")
             try:
                 evaluer(ctx, note)
-            except (zipfile.BadZipFile, KeyError, ValueError, struct.error):
+            except (zipfile.BadZipFile, zlib.error, EOFError, KeyError, ValueError, struct.error):
                 note.statut = "illisible"         # dernière version abîmée : raison de plus pour en faire une nouvelle
             if note.statut == "aucun" and not forcer:
                 if note.manif.get("etat") != note.empreinte:          # réenregistrée par l'app, contenu identique

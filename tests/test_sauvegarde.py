@@ -228,11 +228,19 @@ class Sauvegarde(unittest.TestCase):
         self.note("a", "A", 3)
         self.snotes("sauver")
         fichier, = glob.glob(os.path.join(self.dest, "A", "*.sdocx"))
-        open(fichier, "w").close()
-        shutil.rmtree(self.home)
-        self.note("a", "A", 4, ms=T0 + 3_600_000)
-        self.assertEqual(self.snotes("sauver"), 0)
-        self.assertEqual(len(os.listdir(os.path.join(self.dest, "A"))), 2)
+        with open(fichier, "rb") as f:
+            intact = f.read()
+        debut = intact.index(b".page") + 5                          # données compressées de la première page
+        for i, abime in enumerate((b"", intact[:debut] + b"\xff" * 40 + intact[debut + 40:])):
+            with self.subTest(i):
+                for vieux in glob.glob(os.path.join(self.dest, "A", "*")):
+                    os.remove(vieux)
+                with open(fichier, "wb") as f:
+                    f.write(abime)
+                shutil.rmtree(self.home)
+                self.note("a", "A", 4 + i, ms=T0 + 3_600_000)
+                self.assertEqual(self.snotes("sauver"), 0)
+                self.assertEqual(len(os.listdir(os.path.join(self.dest, "A"))), 2)
 
     def test_une_note_en_echec_n_arrete_pas_les_autres(self):
         self.note("a", "A", 3)

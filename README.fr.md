@@ -42,7 +42,7 @@ Il faut Windows 10 ou 11 avec **Samsung Notes pour Windows** synchronisé avec S
 
 Au premier lancement, `snotes` pose trois questions (Entrée garde la valeur entre crochets) : le dossier de sauvegarde, les numéros des dossiers à suivre (`tout` = tous) et le nombre de versions à garder par note (`0` = toutes).
 
-Sans pipx ni Git : télécharge le ZIP (**Code > Download ZIP**), extrais-le, lance `py snotes.py installer` dans ce dossier, puis ouvre un nouveau terminal.
+Sans pipx ni Git : télécharge le ZIP (**Code > Download ZIP**), extrais-le, lance `py snotes.py installer` dans ce dossier, puis ouvre un nouveau terminal. `installer` n'est pas testé avec le Python du Microsoft Store : préfère [python.org](https://www.python.org/downloads/).
 
 ## Commandes
 
@@ -81,7 +81,7 @@ Un changement est **important** à partir de 50 traits, de 5 % de l'écriture de
 - `snotes` ne voit que les notes déjà synchronisées sur le PC.
 - Déplacer, redimensionner ou recolorier des traits, images ou formes existants n'est **pas détecté** : rien ne le distingue d'une remise à l'échelle par l'app. Si tu n'as fait que ça, lance `snotes sauver <note> --forcer`.
 - Le texte tapé est comparé grâce à un cache en clair sur ce PC (`%LOCALAPPDATA%\snotes`). Sur un nouveau PC, des notes inchangées peuvent être sauvegardées une fois de plus.
-- Les sauvegardes automatiques n'affichent aucune fenêtre. Vérifie-les avec `snotes auto statut`, ou dans `_journal_export.txt`.
+- Les sauvegardes automatiques n'affichent aucune fenêtre. Vérifie-les avec `snotes auto statut`, ou dans `_journal_export.txt` (dans le dossier de sauvegarde, ou dans `%LOCALAPPDATA%\snotes` si le lecteur était absent).
 
 ## Désinstaller
 

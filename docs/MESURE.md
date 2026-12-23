@@ -30,7 +30,7 @@ l'app**, qui recalcule les coordonnées des traits sans que l'utilisateur ait ri
    sert **qu'à l'affichage** (dégradé de couleur vert→orange→rouge, tri du plus modifié au
    premier), **jamais** à la classification aucun/mineur/important.
 3. **Texte tapé** : comparé caractère par caractère (le texte de la dernière
-   sauvegarde est gardé dans un cache local ; mot par mot au-delà de 2 000 caractères).
+   sauvegarde est gardé dans un cache local ; mot par mot au-delà de 2 000 caractères, ligne par ligne au-delà de 20 000).
 4. **PDF et images importés** : comptés à part, jamais mêlés aux traits.
 5. **Important** si l'un de ces seuils est atteint (`niveau`) :
    - une **page pleine** ajoutée ou supprimée, ou un **PDF/image** importé/retiré ;
