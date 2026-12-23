@@ -13,18 +13,20 @@ snotes : sauvegarde et suivi des modifications de Samsung Notes (application Win
   snotes installer          rend la commande « snotes » utilisable dans n'importe quel terminal
 
 [filtre] = un morceau du nom ou du dossier d'une note, par exemple : snotes details chap3
-Avant « snotes installer », lance l'outil avec : py snotes.py etat
+Sans installation, lance l'outil avec : py snotes.py etat
 
-Lecture seule : snotes ne modifie jamais tes notes, et n'écrase ni n'efface jamais une sauvegarde.
+Lecture seule : snotes ne modifie jamais tes notes. Il n'écrase jamais une sauvegarde, et n'en efface
+que si tu limites le nombre de versions (snotes config --garder).
 """
-import argparse, collections, datetime, difflib, glob, hashlib, io, json, os, re, shutil
+import argparse, collections, contextlib, datetime, difflib, glob, hashlib, io, json, os, re, shutil
 import sqlite3, string, struct, subprocess, sys, tempfile, time, traceback, zipfile
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SIG = b"Document for S-Pen SDK"
 MANIFESTE = "_export_samsung_notes.json"
 JOURNAL = "_journal_export.txt"
 SUPPRIMEES = "_Supprimées dans Samsung Notes"
+EN_ATTENTE = "_En cours de déplacement"
 NOM_TACHE = "Sauvegarde Samsung Notes"
 RESERVES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
 CONFIG_DEFAUT = {
@@ -124,6 +126,13 @@ def interactif():
 # --------------------------------------------------------------------------
 #  Format interne de Samsung Notes
 # --------------------------------------------------------------------------
+def nom_sur(nom):
+    """Un nom lu dans une note (peut-être reçue de quelqu'un) ne doit jamais sortir du dossier de la note."""
+    if not nom or re.search(r"[\\/:\x00-\x1f]", nom):
+        raise ValueError("nom de fichier interdit dans la note")
+    return nom
+
+
 def lire_media_info(b):
     """media/mediaInfo.dat -> [(nom du fichier, empreinte sha256)] dans l'ordre officiel."""
     _version, nbm = struct.unpack_from("<IH", b, 0)
@@ -133,7 +142,7 @@ def lire_media_info(b):
         e = b[p + 4:p + 4 + t]
         p += 4 + t
         _id, lg = struct.unpack_from("<IH", e, 0)
-        medias.append((e[6:6 + 2 * lg].decode("utf-16le"), e[6 + 2 * lg:6 + 2 * lg + 64].decode("ascii")))
+        medias.append((nom_sur(e[6:6 + 2 * lg].decode("utf-16le")), e[6 + 2 * lg:6 + 2 * lg + 64].decode("ascii")))
     if b[p:] not in (b"", b"EOFX"):
         raise ValueError("mediaInfo.dat : fin inattendue")
     return medias
@@ -145,7 +154,7 @@ def lire_pages(b):
     p, pages = 34, []
     for _ in range(nbp):
         lg = struct.unpack_from("<H", b, p)[0]
-        pages.append(b[p + 2:p + 2 + 2 * lg].decode("utf-16le"))
+        pages.append(nom_sur(b[p + 2:p + 2 + 2 * lg].decode("utf-16le")))
         p += 2 + 2 * lg + 32
     if p != len(b):
         raise ValueError("pageIdInfo.dat : taille incohérente")
@@ -323,8 +332,8 @@ def diff_texte(a, b):
     if a == b:
         return 0, 0
     plus = moins = 0
-    if max(len(a), len(b)) > 20000:               # gros textes : comparaison ligne par ligne
-        la, lb = a.splitlines(), b.splitlines()
+    if max(len(a), len(b)) > 2000:                # au-delà, caractère par caractère prend des secondes : mot par mot
+        la, lb = re.findall(r"\S+\s*", a), re.findall(r"\S+\s*", b)
         for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, la, lb, autojunk=False).get_opcodes():
             if op in ("replace", "delete"):
                 moins += sum(len(x) for x in la[i1:i2])
@@ -368,7 +377,8 @@ def comparer(av, ap, texte_av=None, texte_ap=None):
          "pages_plus": [i + 1 for i, u in enumerate(oap) if u not in pav],
          "pages_moins": [i + 1 for i, u in enumerate(oav) if u not in pap],
          "reordonnees": [u for u in oav if u in pap] != [u for u in oap if u in pav]}
-    for t in list(TYPES_OBJETS) + ["?"]:
+    types = sorted({*TYPES_OBJETS, "?"} | {t for _, o, _ in av["pages"] + ap["pages"] for t in o})
+    for t in types:
         a, ta = _compter(av["pages"], t)
         b, tb = _compter(ap["pages"], t)
         plus, moins = b - a, a - b
@@ -388,7 +398,7 @@ def comparer(av, ap, texte_av=None, texte_ap=None):
     for i, u in enumerate(oap):
         if u in pav and pav[u] == pap[u]:
             continue
-        reel = any(_bilan_page(pav.get(u), pap[u], t)[:2] != (0, 0) for t in list(TYPES_OBJETS) + ["?"]) \
+        reel = any(_bilan_page(pav.get(u), pap[u], t)[:2] != (0, 0) for t in types) \
             or _bilan_page(pav.get(u), pap[u], "2")[2]
         plus, moins, _ = _bilan_page(pav.get(u), pap[u])
         if u not in pav:
@@ -474,6 +484,8 @@ def resume_court(d):
 #  Base de données de l'app : titres et dossiers
 # --------------------------------------------------------------------------
 def lire_base(localstate):
+    if not os.path.isfile(os.path.join(localstate, "Storage.sqlite")):
+        sys.exit("La base de Samsung Notes est introuvable : ouvre l'application une première fois.")
     tmp = tempfile.mkdtemp(prefix="snotes_")
     try:
         for i in range(3):
@@ -482,13 +494,12 @@ def lire_base(localstate):
                     src = os.path.join(localstate, "Storage.sqlite" + suffixe)
                     if os.path.exists(src):
                         shutil.copyfile(src, os.path.join(tmp, "Storage.sqlite" + suffixe))
-                con = sqlite3.connect(os.path.join(tmp, "Storage.sqlite"))
-                con.row_factory = sqlite3.Row
-                dossiers = {r["UUID"]: (r["ParentUUID"], r["DisplayName"])
-                            for r in con.execute("SELECT * FROM CategoryTreeDB")}
-                notes = [dict(r) for r in con.execute("SELECT * FROM NoteDB")]
-                con.close()
-                return dossiers, notes
+                # closing : une connexion restée ouverte empêcherait d'effacer cette copie des notes
+                with contextlib.closing(sqlite3.connect(os.path.join(tmp, "Storage.sqlite"))) as con:
+                    con.row_factory = sqlite3.Row
+                    dossiers = {r["UUID"]: (r["ParentUUID"], r["DisplayName"])
+                                for r in con.execute("SELECT * FROM CategoryTreeDB")}
+                    return dossiers, [dict(r) for r in con.execute("SELECT * FROM NoteDB")]
             except sqlite3.DatabaseError:
                 if i == 2:
                     raise
@@ -503,7 +514,7 @@ def nettoyer(texte, defaut):
         t = t.replace(invisible, "")
     t = t.replace("/", "-").replace("\\", "-").replace(":", " -").replace('"', "'")
     t = re.sub(r"[?*]", "", t)
-    t = re.sub(r"[<>|\x00-\x1f]", "_", t)
+    t = re.sub(r"[<>|\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "_", t)
     t = re.sub(r"\s+", " ", t).strip().rstrip(". ")
     if not t:
         t = defaut
@@ -547,17 +558,33 @@ def maison():
     return base
 
 
-def charger_config():
+def lire_json(chemin):
+    """Contenu du fichier, {} s'il n'existe pas. Illisible : on s'arrête, sinon il serait pris pour vide puis écrasé."""
     try:
-        with open(os.path.join(maison(), "config.json"), encoding="utf-8") as f:
-            return dict(CONFIG_DEFAUT, **json.load(f))
-    except (OSError, ValueError):
-        return dict(CONFIG_DEFAUT)
+        with open(chemin, encoding="utf-8-sig") as f:
+            contenu = json.load(f)
+        if not isinstance(contenu, dict):
+            raise ValueError("contenu inattendu")
+        return contenu
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"Fichier illisible, rien n'a été fait : {chemin}\n  {e}\n"
+                 "Réessaie ; si l'erreur persiste, corrige ce fichier (ou renomme-le pour repartir de zéro).")
+
+
+def ecrire_json(chemin, contenu):
+    with open(chemin + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(contenu, f, ensure_ascii=False, indent=1)
+    remplacer(chemin + ".tmp", chemin)
+
+
+def charger_config():
+    return dict(CONFIG_DEFAUT, **lire_json(os.path.join(maison(), "config.json")))
 
 
 def enregistrer_config(cfg):
-    with open(os.path.join(maison(), "config.json"), "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=1)
+    ecrire_json(os.path.join(maison(), "config.json"), cfg)
 
 
 def trouver_localstate():
@@ -584,8 +611,18 @@ def destination_par_defaut():
     return trouver_google_drive() or os.path.join(os.path.expanduser("~"), "Documents", "Backup Samsung Notes")
 
 
+def normaliser(chemin):
+    return os.path.abspath(os.path.expanduser(os.path.expandvars(chemin)))
+
+
 def chemin_abs(dest, rel):
-    return os.path.join(dest, *rel.split("/"))
+    racine = os.path.abspath(dest)
+    chemin = os.path.abspath(os.path.join(racine, *rel.split("/")))
+    if chemin != racine and not chemin.startswith(os.path.join(racine, "")):
+        raise ValueError(f"chemin hors du dossier de sauvegarde : {rel}")
+    if os.name == "nt" and not chemin.startswith("\\\\?\\"):    # préfixe : autorise plus de 260 caractères
+        chemin = "\\\\?\\UNC" + chemin[1:] if chemin.startswith("\\\\") else "\\\\?\\" + chemin
+    return chemin
 
 
 def cle_version(nom):
@@ -596,22 +633,16 @@ def cle_version(nom):
 def lister_versions(dossier):
     if not os.path.isdir(dossier):
         return []
-    return sorted((f for f in os.listdir(dossier) if f.endswith(".sdocx")), key=cle_version)
+    return sorted((f for f in os.listdir(dossier)
+                   if f.endswith(".sdocx") and os.path.isfile(os.path.join(dossier, f))), key=cle_version)
 
 
 def charger_manifeste(dest):
-    try:
-        with open(os.path.join(dest, MANIFESTE), encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return lire_json(os.path.join(dest, MANIFESTE))
 
 
 def enregistrer_manifeste(dest, manif):
-    f_manif = os.path.join(dest, MANIFESTE)
-    with open(f_manif + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(manif, f, ensure_ascii=False, indent=1)
-    remplacer(f_manif + ".tmp", f_manif)
+    ecrire_json(os.path.join(dest, MANIFESTE), manif)
 
 
 def lire_cache(uid):
@@ -623,8 +654,9 @@ def lire_cache(uid):
 
 
 def ecrire_cache(uid, version, resume, texte):
-    with open(os.path.join(maison(), "resumes", uid + ".json"), "w", encoding="utf-8") as f:
-        json.dump({"format": CACHE_FORMAT, "version": version, "texte": texte, "resume": resume}, f)
+    with contextlib.suppress(OSError):           # simple cache : son échec ne doit pas faire échouer la sauvegarde
+        with open(os.path.join(maison(), "resumes", uid + ".json"), "w", encoding="utf-8") as f:
+            json.dump({"format": CACHE_FORMAT, "version": version, "texte": texte, "resume": resume}, f)
 
 
 def remplacer(src, dst, essais=5):
@@ -639,48 +671,46 @@ def remplacer(src, dst, essais=5):
             time.sleep(2)
 
 
-def nom_libre(dossier, base):
+def nom_libre(dossier, base, ext=".sdocx"):
     """base.sdocx, ou base (2).sdocx… si le nom est déjà pris : on n'écrase jamais."""
-    nom, i = base + ".sdocx", 2
+    nom, i = base + ext, 2
     while os.path.exists(os.path.join(dossier, nom)):
-        nom, i = f"{base} ({i}).sdocx", i + 1
+        nom, i = f"{base} ({i}){ext}", i + 1
     return nom
 
 
-def deplacer_dossier(src, dst):
-    """Déplace un dossier de versions sans jamais écraser un fichier existant."""
-    if not os.path.isdir(src):
+def deplacer_versions(src, dst):
+    """Déplace les fichiers d'une note sans rien écraser. Les sous-dossiers restent : ils sont à d'autres notes."""
+    if src == dst or not os.path.isdir(src):
         return
-    if not os.path.exists(dst):
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        remplacer(src, dst)
-        return
-    for f in os.listdir(src):
-        cible = nom_libre(dst, f[:-6]) if f.endswith(".sdocx") else f
-        remplacer(os.path.join(src, f), os.path.join(dst, cible))
-    try:
-        os.rmdir(src)
-    except OSError:
-        pass
+    os.makedirs(dst, exist_ok=True)
+    for f in sorted(os.listdir(src), key=cle_version):
+        if os.path.isfile(os.path.join(src, f)):
+            remplacer(os.path.join(src, f), os.path.join(dst, nom_libre(dst, *os.path.splitext(f))))
 
 
 def supprimer_vides(dossier, dest):
     """Retire les dossiers devenus vides après un déplacement (jamais le dossier de sauvegarde)."""
-    dossier, dest = os.path.abspath(dossier), os.path.abspath(dest)
-    while dossier.startswith(dest + os.sep) and os.path.isdir(dossier) and not os.listdir(dossier):
-        os.rmdir(dossier)
-        dossier = os.path.dirname(dossier)
+    with contextlib.suppress(OSError):
+        while dossier.startswith(dest.rstrip(os.sep) + os.sep) and (not os.path.isdir(dossier) or not os.listdir(dossier)):
+            if os.path.isdir(dossier):
+                os.rmdir(dossier)
+            dossier = os.path.dirname(dossier)
 
 
 def journal(dest, ligne, details=()):
     texte = [f"[{datetime.datetime.now():%Y-%m-%d %H:%M}] {ligne}"] + [f"    ! {d}" for d in details]
-    try:
-        f_j = os.path.join(dest, JOURNAL)
-        anciennes = open(f_j, encoding="utf-8").read().splitlines()[-2000:] if os.path.exists(f_j) else []
-        with open(f_j, "w", encoding="utf-8") as f:
-            f.write("\n".join(anciennes + texte) + "\n")
-    except OSError:
-        pass
+    for dossier in (dest, maison()):             # destination absente : le journal va à côté de la configuration
+        try:
+            f_j, anciennes = os.path.join(dossier, JOURNAL), []
+            if os.path.exists(f_j):
+                with open(f_j, encoding="utf-8", errors="replace") as f:
+                    anciennes = f.read().splitlines()[-2000:]
+            with open(f_j, "w", encoding="utf-8") as f:
+                f.write("\n".join(anciennes + texte) + "\n")
+            return
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -704,10 +734,18 @@ class Note:
 
 
 class Contexte:
-    def __init__(self, a):
-        self.localstate = a.localstate or trouver_localstate()
+    def __init__(self):
+        self.dest = maison()                     # pour le journal, tant que la destination n'est pas connue
+        self.inconnus = []                       # dossiers suivis qui n'existent pas (ou plus) dans l'app
+
+    def charger(self, a):
         self.cfg = charger_config()
-        self.dest = a.dest or self.cfg["destination"] or destination_par_defaut()
+        self.localstate = a.localstate or trouver_localstate()
+        dest = normaliser(a.dest or self.cfg["destination"] or destination_par_defaut())
+        lecteur = os.path.splitdrive(dest)[0]
+        if a.commande != "config" and lecteur and not os.path.isdir(lecteur + os.sep):
+            sys.exit(f"Le dossier de sauvegarde {dest} est inaccessible : le lecteur {lecteur} n'est pas là.")
+        self.dest = dest
 
 
 def inventaire(ctx, filtre=None):
@@ -720,23 +758,29 @@ def inventaire(ctx, filtre=None):
         if homonymes["/".join(r).lower()] > 1:      # deux notes au même nom dans le même dossier
             r[-1] = f"{r[-1]} [{uid[-6:]}]"
     manif = charger_manifeste(ctx.dest)
+    if manif and not actives:                       # app réinitialisée ou déconnectée : tout semblerait supprimé
+        sys.exit("Samsung Notes ne contient plus aucune note : par prudence, rien n'est touché dans les sauvegardes.")
+    pris = {info["chemin"].lower() for info in manif.values()}
+    voulus = {d.lower() for d in ctx.cfg["dossiers"]}
+    existants = {"/".join(chemin_dossier(c, dossiers)).lower() for c in dossiers} | {""}
+    ctx.inconnus = [d for d in ctx.cfg["dossiers"] if d.lower() not in existants]
     suivies = []
     for n in actives:
         uid = n["UUID"]
         rel = "/".join(cibles[uid])
         top = chemins[uid][0] if chemins[uid] else ""
-        if ctx.cfg["dossiers"] and top not in ctx.cfg["dossiers"]:
+        if voulus and top.lower() not in voulus:
             continue
         if filtre and filtre.lower() not in rel.lower():
             continue
         info = manif.get(uid)
-        if info is None and lister_versions(chemin_abs(ctx.dest, rel)):
+        if info is None and rel.lower() not in pris and lister_versions(chemin_abs(ctx.dest, rel)):
             info = {"chemin": rel, "etat": ""}      # sauvegardes déjà présentes (suivi perdu ou interrompu)
         suivies.append(Note(uid, rel, top, n, dossier_note(ctx.localstate, n), info))
     suivies.sort(key=lambda x: x.rel.lower())
     supprimees = [(uid, info) for uid, info in manif.items() if uid not in cibles
                   and (not filtre or filtre.lower() in info["chemin"].lower())]
-    return suivies, supprimees, manif
+    return suivies, supprimees, manif, {uid: "/".join(r) for uid, r in cibles.items()}
 
 
 def base_de_comparaison(ctx, note):
@@ -783,10 +827,16 @@ def evaluer_tout(ctx, notes, analyse_forcee=False):
     return groupes
 
 
+def message_inconnu(dossier):
+    return f"Dossier suivi introuvable dans Samsung Notes : « {dossier} » (renommé ?). À corriger avec : snotes config"
+
+
 def entete(ctx, notes, titre):
     suivis = ", ".join(ctx.cfg["dossiers"]) if ctx.cfg["dossiers"] else "tous les dossiers"
     print(coul(titre, GRAS) + coul(f"   {pl(len(notes), 'note')} suivie{'s' if len(notes) > 1 else ''} ({suivis})", GRIS))
     print(coul(f"Sauvegardes : {ctx.dest}", GRIS))
+    for d in ctx.inconnus:
+        print(coul("! " + message_inconnu(d), ROUGE))
     print()
 
 
@@ -798,7 +848,7 @@ ETIQUETTES = {"important": ("IMPORTANT", ROUGE), "mineur": ("mineur", JAUNE), "n
 #  Commandes
 # --------------------------------------------------------------------------
 def cmd_etat(ctx, filtre=None, tout=False):
-    notes, supprimees, _ = inventaire(ctx, filtre)
+    notes, supprimees, _, _ = inventaire(ctx, filtre)
     entete(ctx, notes, "Samsung Notes : état des sauvegardes")
     leg = "  ".join(coul(f"[{l}]", c) for l, c in
                      (("à sauvegarder", ROUGE), ("petit chgt", JAUNE), ("nouvelle", CYAN),
@@ -859,8 +909,12 @@ def cmd_etat(ctx, filtre=None, tout=False):
         quoi = [x for x in ("des notes renommées ou déplacées" if deplacees else "",
                             "des notes supprimées dans l'app" if supprimees else "") if x]
         print("→ Rien d'écrit de nouveau, mais " + " et ".join(quoi) + " :  snotes sauver  réorganise leurs sauvegardes.")
-    else:
+    elif not notes:
+        print("→ Aucune note ne correspond.")
+    elif not (groupes["erreur"] or groupes["absente"] or ctx.inconnus):
         print(coul("→ Tout est à jour, rien à sauvegarder.", VERT))
+    if groupes["erreur"] or groupes["absente"]:
+        print(coul(f"→ {pl(len(groupes['erreur']) + len(groupes['absente']), 'note')} impossible(s) à vérifier (voir ci-dessus).", ROUGE))
     if imp or mini:
         print(coul("  Détail des changements :  snotes details", GRIS))
 
@@ -871,7 +925,7 @@ def afficher_details(note):
     print(coul(note.rel, GRAS) + "   " + coul(etiquette, couleur))
     if note.manif and note.manif.get("chemin") != note.rel:
         print(coul(f"  (avant : {note.manif['chemin']})", GRIS))
-    print(coul(f"  Dernière sauvegarde : {date_version(note.versions[-1])}", GRIS))
+    print(coul(f"  Dernière version : {date_version(note.versions[-1])}", GRIS))
     print(f"  Ampleur      : {barre(d['intensite'] / 100, 12)}  {pct(d['intensite'])} de la note modifié")
     pages = f"{d['pages_avant']} → {d['pages_apres']}"
     morceaux = [x for x in (pl(len(d["pages_plus"]), "nouvelle", "nouvelles") if d["pages_plus"] else "",
@@ -936,7 +990,7 @@ def afficher_nouvelle(note):
 
 
 def cmd_details(ctx, filtre=None):
-    notes, supprimees, _ = inventaire(ctx, filtre)
+    notes, supprimees, _, _ = inventaire(ctx, filtre)
     entete(ctx, notes, "Samsung Notes : détail des changements")
     groupes = evaluer_tout(ctx, notes, analyse_forcee=bool(filtre))
     for s in ("important", "mineur"):            # le plus modifié en premier
@@ -950,39 +1004,77 @@ def cmd_details(ctx, filtre=None):
                 if not filtre:
                     continue
                 print(coul(note.rel, GRAS) + "   " + coul("aucun changement", GRIS))
-                print(coul(f"  Identique à la sauvegarde du {date_version(note.versions[-1])}", GRIS))
+                print(coul(f"  Identique à la version du {date_version(note.versions[-1])}", GRIS))
                 print()
             else:
                 afficher_details(note)
             montrees += 1
     for note in groupes["erreur"]:
         print(coul(note.rel, GRAS) + "   " + coul(f"erreur : {note.erreur}", ROUGE))
+    for note in groupes["absente"]:
+        print(coul(note.rel, GRAS) + "   " + coul("contenu pas encore téléchargé sur ce PC", GRIS))
     for _, info in supprimees:
         print(coul(info["chemin"], GRAS) + "   " + coul("supprimée dans l'app", GRIS))
-    if not montrees and not supprimees and not groupes["erreur"]:
+    if not notes:
+        print("Aucune note ne correspond.")
+    elif not montrees and not supprimees and not groupes["erreur"] and not groupes["absente"]:
         print(coul("Aucun changement depuis la dernière sauvegarde.", VERT))
 
 
 def cmd_sauver(ctx, filtre=None, forcer=False, importants=False):
     debut = time.time()
     os.makedirs(ctx.dest, exist_ok=True)
-    notes, supprimees, manif = inventaire(ctx, filtre)
+    notes, _, manif, cibles = inventaire(ctx, filtre)
     entete(ctx, notes, "Samsung Notes : sauvegarde")
-    stats, problemes = collections.Counter(), []
+    stats, problemes = collections.Counter(), [message_inconnu(d) for d in ctx.inconnus]
+
+    def occupe(uid, rel):
+        return any(i["chemin"].lower() == rel.lower() for u, i in manif.items() if u != uid)
+
+    def ranger(uid, rel):
+        """Déplace les versions d'une note vers rel et l'inscrit aussitôt au manifeste."""
+        try:
+            if occupe(uid, rel):
+                raise ValueError("emplacement encore occupé par une autre note")
+            src = chemin_abs(ctx.dest, manif[uid]["chemin"])
+            deplacer_versions(src, chemin_abs(ctx.dest, rel))
+        except (OSError, ValueError) as e:
+            stats["échecs"] += 1
+            problemes.append(f"{manif[uid]['chemin']} : déplacement impossible ({e})")
+            return False
+        manif[uid] = dict(manif[uid], chemin=rel)
+        if uid not in cibles:
+            del manif[uid]
+        enregistrer_manifeste(ctx.dest, manif)
+        supprimer_vides(src, chemin_abs(ctx.dest, ""))
+        return True
+
+    # Tout ranger AVANT de sauvegarder, même hors filtre : un emplacement libéré peut être repris par une autre note.
+    for uid, info in [x for x in manif.items() if x[0] not in cibles]:   # mises de côté, jamais effacées
+        if ranger(uid, SUPPRIMEES + "/" + info["chemin"]):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(maison(), "resumes", uid + ".json"))
+            stats["mises de côté (supprimées dans l'app)"] += 1
+            print(f"  {coul('→', GRIS)} {info['chemin']}  " + coul(f"supprimée dans l'app : rangée dans {SUPPRIMEES}", GRIS))
+    renommees = [uid for uid in manif if uid in cibles and manif[uid]["chemin"] != cibles[uid]]
+    for uid in renommees:                 # en deux temps, pour les échanges de noms et les changements de casse
+        ranger(uid, EN_ATTENTE + "/" + uid)
+    for uid in renommees:
+        if ranger(uid, cibles[uid]):
+            stats["renommées/déplacées"] += 1
     for note in notes:
         if not note.dossier:
             stats["introuvables"] += 1
             problemes.append(f"{note.rel} : contenu absent du PC (pas encore téléchargé ?)")
             continue
         try:
-            if note.manif and note.manif.get("chemin") != note.rel:   # renommée/déplacée : ses versions suivent
-                vieux = chemin_abs(ctx.dest, note.manif["chemin"])
-                if os.path.isdir(vieux):
-                    deplacer_dossier(vieux, chemin_abs(ctx.dest, note.rel))
-                    supprimer_vides(os.path.dirname(vieux), ctx.dest)
-                    stats["renommées/déplacées"] += 1
-                note.manif = manif[note.uid] = dict(note.manif, chemin=note.rel)
-            evaluer(ctx, note)
+            note.manif = manif.get(note.uid, note.manif)
+            if occupe(note.uid, note.rel) or (note.manif and note.manif["chemin"] != note.rel):
+                raise RuntimeError("emplacement indisponible, nouvel essai à la prochaine sauvegarde")
+            try:
+                evaluer(ctx, note)
+            except (zipfile.BadZipFile, KeyError, ValueError, struct.error):
+                note.statut = "illisible"         # dernière version abîmée : raison de plus pour en faire une nouvelle
             if note.statut == "aucun" and not forcer:
                 if note.manif.get("etat") != note.empreinte:          # réenregistrée par l'app, contenu identique
                     manif[note.uid] = dict(note.manif, etat=note.empreinte)
@@ -997,6 +1089,10 @@ def cmd_sauver(ctx, filtre=None, forcer=False, importants=False):
             ms = note.ligne.get("LastModifiedAt") or 0
             date = datetime.datetime.fromtimestamp(ms / 1000) if ms > 0 else datetime.datetime.now()
             nom = nom_libre(d_versions, date.strftime("%Y-%m-%d_%Hh%M"))
+            if note.versions and cle_version(nom) <= cle_version(note.versions[-1]):
+                # horloge qui recule : la nouvelle version doit rester la dernière, sinon « --garder » l'effacerait
+                base, k = cle_version(note.versions[-1])
+                nom = f"{base} ({k + 1}).sdocx"
             tmp = os.path.join(d_versions, nom + ".tmp")
             with open(tmp, "wb") as f:
                 f.write(data)
@@ -1007,7 +1103,8 @@ def cmd_sauver(ctx, filtre=None, forcer=False, importants=False):
             manif[note.uid] = {"chemin": note.rel, "etat": empreinte_etat(etat)}
             enregistrer_manifeste(ctx.dest, manif)      # progression gardée même si la sauvegarde est interrompue
             stats["sauvegardées"] += 1
-            detail = "première sauvegarde" if note.statut == "nouvelle" else (resume_court(note.diff) if note.diff else "sauvegarde forcée")
+            detail = "première sauvegarde" if note.statut == "nouvelle" else \
+                "la version précédente est illisible" if note.statut == "illisible" else (resume_court(note.diff) if note.diff else "sauvegarde forcée")
             print(f"  {coul('✓', VERT)} {note.rel}  " + coul(detail, GRIS))
             garder = int(ctx.cfg.get("garder_versions") or 0)
             if garder > 0:
@@ -1019,26 +1116,18 @@ def cmd_sauver(ctx, filtre=None, forcer=False, importants=False):
             problemes.append(f"{note.rel} : {e}")
             print(f"  {coul('✗', ROUGE)} {note.rel}  " + coul(str(e), ROUGE))
 
-    for uid, info in supprimees:          # supprimées dans l'app : mises de côté, jamais effacées
-        src = chemin_abs(ctx.dest, info["chemin"])
-        if os.path.isdir(src):
-            deplacer_dossier(src, os.path.join(ctx.dest, SUPPRIMEES, *info["chemin"].split("/")))
-            supprimer_vides(os.path.dirname(src), ctx.dest)
-            stats["mises de côté (supprimées dans l'app)"] += 1
-            print(f"  {coul('→', GRIS)} {info['chemin']}  " + coul(f"supprimée dans l'app : rangée dans {SUPPRIMEES}", GRIS))
-        del manif[uid]
-
     enregistrer_manifeste(ctx.dest, manif)
-    bilan = ", ".join(f"{v} {k}" for k, v in stats.items()) or "rien à faire"
+    bilan = ", ".join(f"{k} : {v}" for k, v in stats.items()) or "rien à faire"
     journal(ctx.dest, f"{len(notes)} notes : {bilan} ({time.time() - debut:.0f} s)", problemes)
     print()
     print(coul("Bilan : ", GRAS) + bilan)
     for p in problemes:
         print(coul("  ! " + p, ROUGE))
+    return 1 if stats["échecs"] or ctx.inconnus else 0
 
 
 def cmd_versions(ctx, filtre):
-    notes, _, _ = inventaire(ctx, filtre)
+    notes, _, _, _ = inventaire(ctx, filtre)
     if not notes:
         print("Aucune note ne correspond à « " + filtre + " ».")
         return
@@ -1056,20 +1145,21 @@ def cmd_versions(ctx, filtre):
 def cmd_config(ctx, a):
     cfg = ctx.cfg
     if a.destination or a.dossiers is not None or a.garder is not None:
-        if a.destination:
-            cfg["destination"] = a.destination
+        if a.garder is not None and a.garder < 0:
+            sys.exit("--garder : nombre de versions à garder par note, 0 = toutes.")
+        cfg["destination"] = normaliser(a.destination or cfg["destination"] or destination_par_defaut())
         if a.dossiers is not None:
             cfg["dossiers"] = [] if a.dossiers.strip().lower() in ("", "tout", "tous") else \
                 [x.strip() for x in a.dossiers.split(",") if x.strip()]
         if a.garder is not None:
-            cfg["garder_versions"] = max(0, a.garder)
+            cfg["garder_versions"] = a.garder
         enregistrer_config(cfg)
     elif interactif():
         print(coul("Configuration de snotes", GRAS) + coul("   (Entrée = garder la valeur entre crochets)", GRIS))
         print()
         defaut = cfg["destination"] or destination_par_defaut()
         rep = input(f"Dossier de sauvegarde [{defaut}] : ").strip().strip('"')
-        cfg["destination"] = rep or defaut
+        cfg["destination"] = normaliser(rep or defaut)
         dossiers, notes = lire_base(ctx.localstate)
         compte = collections.Counter()
         for n in notes:
@@ -1088,7 +1178,10 @@ def cmd_config(ctx, a):
             cfg["dossiers"] = []
         elif rep:
             choix = [int(x) for x in re.findall(r"\d+", rep) if 1 <= int(x) <= len(noms)]
-            cfg["dossiers"] = [noms[i - 1] for i in choix]
+            if choix:
+                cfg["dossiers"] = [noms[i - 1] for i in choix]
+            else:
+                print(coul("  Aucun numéro valable : dossiers suivis inchangés.", JAUNE))
         rep = input(f"Combien de versions garder par note (0 = toutes) [{cfg['garder_versions']}] : ").strip()
         if rep.isdigit():
             cfg["garder_versions"] = int(rep)
@@ -1104,22 +1197,28 @@ def cmd_config(ctx, a):
 
 
 def powershell(commande):
-    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", commande], check=True)
+    # chemin complet : sinon Windows chercherait d'abord « powershell.exe » dans le dossier courant
+    exe = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if subprocess.run([exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", commande]).returncode:
+        sys.exit("Échec : le Planificateur de tâches Windows a refusé l'opération (voir ci-dessus).")
 
 
 def cmd_auto(action, jour, heure):
     if os.name != "nt":
         sys.exit("La sauvegarde automatique ne fonctionne que sous Windows.")
     if action == "activer":
-        jour_en = JOURS.get(jour.strip().lower())
-        if not jour_en or not re.fullmatch(r"\d{1,2}:\d{2}", heure):
+        jour_en = JOURS.get(jour.strip().lower(), jour.strip().capitalize())      # « dimanche » ou « sunday »
+        if jour_en not in JOURS.values() or not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", heure):
             sys.exit("Exemple : snotes auto activer --jour dimanche --heure 20:00")
+        if not charger_config()["destination"]:
+            sys.exit("Choisis d'abord où sauvegarder, avec : snotes config")
         pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
         if not os.path.exists(pythonw):
             pythonw = sys.executable
         arguments = f'"{os.path.abspath(__file__)}" sauver --silencieux'
-        q = lambda s: s.replace("'", "''")
+        q = lambda s: re.sub("(['‘’‚‛])", r"\1\1", s)     # PowerShell traite aussi ’ comme une apostrophe
         powershell(
+            "$ErrorActionPreference = 'Stop'; "
             f"$a = New-ScheduledTaskAction -Execute '{q(pythonw)}' -Argument '{q(arguments)}'; "
             f"$t = New-ScheduledTaskTrigger -Weekly -DaysOfWeek {jour_en} -At {heure}; "
             "$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
@@ -1127,14 +1226,33 @@ def cmd_auto(action, jour, heure):
         print(f"Sauvegarde automatique activée : chaque {jour.lower()} à {heure} "
               "(ou au démarrage suivant si le PC était éteint).")
     elif action == "desactiver":
-        powershell(f"Unregister-ScheduledTask -TaskName '{NOM_TACHE}' -Confirm:$false -ErrorAction SilentlyContinue")
+        powershell(f"$t = Get-ScheduledTask -TaskName '{NOM_TACHE}' -ErrorAction SilentlyContinue; "
+                   "if ($t) { $t | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop }; exit 0")
         print("Sauvegarde automatique désactivée.")
     else:
         powershell(
             f"$t = Get-ScheduledTask -TaskName '{NOM_TACHE}' -ErrorAction SilentlyContinue; "
             "if ($t) { $i = $t | Get-ScheduledTaskInfo; "
-            "'Sauvegarde automatique : activée'; '  Prochaine : ' + $i.NextRunTime; '  Dernière  : ' + $i.LastRunTime } "
-            "else { 'Sauvegarde automatique : désactivée' }")
+            "'Sauvegarde automatique : activée'; '  Prochaine : {0:g}' -f $i.NextRunTime; "
+            "if ($i.LastTaskResult -eq 267011) { '  Dernière  : jamais lancée' } else { "       # SCHED_S_TASK_HAS_NOT_RUN
+            "'  Dernière  : {0:g} ({1})' -f $i.LastRunTime, "
+            f"$(if ($i.LastTaskResult) {{ 'échec, voir {JOURNAL}' }} else {{ 'réussie' }}) }} }} "
+            "else { 'Sauvegarde automatique : désactivée' }; exit 0")
+
+
+def ajouter_au_path(dossier):
+    """Ajoute dossier au Path de l'utilisateur, sans figer les %VARIABLES% qu'il contient déjà."""
+    import ctypes, winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE) as cle:
+        try:
+            valeur, genre = winreg.QueryValueEx(cle, "Path")
+        except FileNotFoundError:
+            valeur, genre = "", winreg.REG_EXPAND_SZ
+        if dossier.lower() in (p.rstrip("\\").lower() for p in os.path.expandvars(valeur).split(";")):
+            return
+        winreg.SetValueEx(cle, "Path", 0, genre, (valeur.rstrip(";") + ";" + dossier).lstrip(";"))
+    # WM_SETTINGCHANGE : prévient l'Explorateur, pour que les nouveaux terminaux voient le changement
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, ctypes.c_wchar_p("Environment"), 2, 5000, None)
 
 
 def cmd_installer():
@@ -1144,13 +1262,10 @@ def cmd_installer():
     cible = os.path.join(base, "snotes.py")
     if os.path.abspath(__file__).lower() != os.path.abspath(cible).lower():
         shutil.copyfile(os.path.abspath(__file__), cible)
-    with open(os.path.join(base, "snotes.cmd"), "w", encoding="mbcs", newline="\r\n") as f:
-        f.write(f'@echo off\n"{sys.executable}" "%~dp0snotes.py" %*\n')
-    q = base.replace("'", "''")
-    powershell(
-        f"$d = '{q}'; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); if (-not $p) {{ $p = '' }}; "
-        "if (-not (($p -split ';') -contains $d)) { "
-        "[Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $d).TrimStart(';'), 'User') }")
+    # UTF-8 + chcp : cmd.exe lirait mal un chemin accentué (C:/Users/Zoé) écrit dans un autre encodage
+    with open(os.path.join(base, "snotes.cmd"), "w", encoding="utf-8", newline="\r\n") as f:
+        f.write('@echo off\nchcp 65001 >nul\n"' + sys.executable.replace("%", "%%") + '" "%~dp0snotes.py" %*\n')
+    ajouter_au_path(base)
     print(f"Commande installée dans {base}")
     print("Ferme ce terminal, ouvres-en un nouveau, puis tape simplement :  snotes")
     print(coul("(pour mettre l'outil à jour plus tard : relance « py snotes.py installer » avec la nouvelle version)", GRIS))
@@ -1176,14 +1291,15 @@ def main(argv=None):
     p.add_argument("--importants", action="store_true", help="ne sauvegarde que les changements importants et les nouvelles notes")
     p.add_argument("--silencieux", action="store_true", help=argparse.SUPPRESS)
     sous.add_parser("versions", help="versions sauvegardées d'une note").add_argument("filtre")
-    p = sous.add_parser("config", help="dossier de sauvegarde, dossiers suivis, nombre de versions")
-    p.add_argument("--destination")
+    p = sous.add_parser("config", help="dossier de sauvegarde, dossiers suivis, nombre de versions",
+                        allow_abbrev=False)
+    p.add_argument("--destination", help="dossier où ranger les sauvegardes")
     p.add_argument("--dossiers", help="ex. « Cours,Perso » ou « tout »")
     p.add_argument("--garder", type=int, help="nombre de versions gardées par note (0 = toutes)")
     p = sous.add_parser("auto", help="sauvegarde automatique hebdomadaire")
     p.add_argument("action", choices=["activer", "desactiver", "statut"])
-    p.add_argument("--jour", default="dimanche")
-    p.add_argument("--heure", default="20:00")
+    p.add_argument("--jour", default="dimanche", help="lundi, mardi… (défaut : dimanche)")
+    p.add_argument("--heure", default="20:00", help="défaut : 20:00")
     sous.add_parser("installer", help="rend la commande « snotes » disponible partout")
     a = ap.parse_args(argv)
     commande = a.commande or "etat"
@@ -1194,29 +1310,38 @@ def main(argv=None):
         return cmd_auto(a.action, a.jour, a.heure)
     if getattr(a, "silencieux", False):
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
-    ctx = Contexte(a)
-    if commande != "config" and not os.path.exists(os.path.join(maison(), "config.json")) and interactif():
-        print(coul("Première utilisation : configuration rapide.", CYAN))
-        cmd_config(ctx, argparse.Namespace(destination=None, dossiers=None, garder=None))
-        ctx = Contexte(a)
-        print()
+    a.commande = commande
+    ctx = Contexte()
     try:
+        ctx.charger(a)
+        if commande != "config" and not os.path.exists(os.path.join(maison(), "config.json")) and interactif():
+            print(coul("Première utilisation : configuration rapide.", CYAN))
+            cmd_config(ctx, argparse.Namespace(destination=None, dossiers=None, garder=None))
+            ctx.charger(a)
+            print()
         if commande == "etat":
             cmd_etat(ctx, getattr(a, "filtre", None), getattr(a, "tout", False))
         elif commande == "details":
             cmd_details(ctx, a.filtre)
         elif commande == "sauver":
-            cmd_sauver(ctx, a.filtre, a.forcer, a.importants)
+            return cmd_sauver(ctx, a.filtre, a.forcer, a.importants)
         elif commande == "versions":
             cmd_versions(ctx, a.filtre)
         elif commande == "config":
             cmd_config(ctx, a)
     except KeyboardInterrupt:
         print("\nInterrompu.")
+        return 130
+    except EOFError:
+        sys.exit("Aucune réponse possible ici : lance « snotes config » dans un terminal.")
+    except SystemExit as e:                       # la tâche planifiée n'a pas d'écran : garder une trace
+        if commande == "sauver":
+            journal(ctx.dest, f"ERREUR ({commande}) {e.code}")
+        raise
     except Exception:
         journal(ctx.dest, f"ERREUR ({commande})", traceback.format_exc().splitlines())
         raise
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

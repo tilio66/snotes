@@ -47,5 +47,5 @@ Le contenu d'un objet contient son **UUID** en ASCII, précédé de `24 00` (lon
 
 ## Références
 
-- [twangodev/sdocx](https://github.com/twangodev/sdocx) : bibliothèque Rust de lecture des `.sdocx`, qui a servi à comprendre la structure des pages
+- [twangodev/sdocx](https://github.com/twangodev/sdocx) : outils Rust pour lire et convertir les `.sdocx`, qui a servi à comprendre la structure des pages
 - [bxff/samsung-notes-format](https://github.com/bxff/samsung-notes-format) : décodage des traits en Python

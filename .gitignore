@@ -18,7 +18,3 @@ Test snotes/
 # Éditeurs
 .vscode/
 .idea/
-
-# Notes de travail privées, jamais publiées
-AUTONOMIE.md
-docs/PRIVE-*.md

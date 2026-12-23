@@ -1,8 +1,8 @@
 # Mesure des changements d'une note
 
 Comment `snotes` décide qu'une note a changé, de combien, et si ça vaut une sauvegarde.
-Ce document fixe l'**objectif**, les **décisions** (vérifiées sur de vraies notes) et ce
-qu'il faut **couvrir** avant d'y toucher. Code concerné : `analyser_page`, `_compter`,
+Ce document fixe l'**objectif**, les **décisions** (vérifiées sur de vraies notes) et les
+limites connues. Code concerné : `analyser_page`, `_compter`,
 `_bilan_page`, `comparer`, `niveau` dans `snotes.py`.
 
 ## Objectif
@@ -29,13 +29,13 @@ l'app**, qui recalcule les coordonnées des traits sans que l'utilisateur ait ri
    ajoutées/supprimées et du texte tapé (plancher à 70 % si un PDF/image est importé). Elle ne
    sert **qu'à l'affichage** (dégradé de couleur vert→orange→rouge, tri du plus modifié au
    premier), **jamais** à la classification aucun/mineur/important.
-3. **Texte tapé** : comparé caractère par caractère (disponible dès la 2ᵉ sauvegarde, car le
-   texte précédent est mis en cache).
+3. **Texte tapé** : comparé caractère par caractère (le texte de la dernière
+   sauvegarde est gardé dans un cache local ; mot par mot au-delà de 2 000 caractères).
 4. **PDF et images importés** : comptés à part, jamais mêlés aux traits.
 5. **Important** si l'un de ces seuils est atteint (`niveau`) :
    - une **page pleine** ajoutée ou supprimée, ou un **PDF/image** importé/retiré ;
    - **≥ `seuil_traits`** (défaut 50) traits ajoutés + effacés ;
-   - des traits **et** `encre_pct ≥ `seuil_encre_pct`** (défaut 5 %) ;
+   - des traits **et** `encre_pct` ≥ `seuil_encre_pct` (défaut 5 %) ;
    - **≥ `seuil_texte`** (défaut 100) caractères de texte tapé.
    Seuils réglables dans `%LOCALAPPDATA%\snotes\config.json`.
 
@@ -46,6 +46,7 @@ l'app**, qui recalcule les coordonnées des traits sans que l'utilisateur ait ri
    recalculés et zéro ajout** (ex. 623, 1006 sur une page). Les compter comme des retouches
    créerait des centaines de **fausses modifications** juste pour avoir consulté la note
    ailleurs. C'est pourquoi un même-UUID-contenu-différent n'est jamais compté.
+   - La même règle vaut pour les images, les formes et les lignes.
    - Corollaire (angle mort assumé) : une **vraie retouche sur place** (recolorier, déplacer
      un trait sans ajout) ressemble à un recalcul et **n'est donc pas comptée**. Indissociable
      du redimensionnement sans décoder la géométrie des traits ; non fait, pour ne pas risquer
@@ -62,28 +63,11 @@ l'app**, qui recalcule les coordonnées des traits sans que l'utilisateur ait ri
 
 - Retouches de traits sur place : non comptées (décision 1).
 - `encre_pct` : proxy par octets (décision 3).
-- Texte tapé : pas de détail à la 1ʳᵉ sauvegarde d'une note.
-- **Reconnaissance de l'écriture manuscrite : absente en local** (base vérifiée : 0 note). On
+- Texte tapé : pas de détail si le cache local manque (nouveau PC).
+- **Reconnaissance de l'écriture manuscrite : absente en local**. On
   ne peut donc pas mesurer/chercher le contenu manuscrit, seulement les traits et le texte tapé.
 
-## À couvrir avant toute modification
+## Cas de référence
 
-Toute évolution de la mesure doit être testée contre ces cas, avec de vraies notes :
-
-- [ ] **Redimensionnement pur** (note ouverte sur un autre appareil) : doit rester **aucun
-      changement**, même avec des centaines de traits recalculés.
-- [ ] **Redimensionnement + ajout sur la même page** (cas « mélangé » réel) : seuls les
-      **ajouts** comptent, pas les recalculés.
-- [ ] **Ajout / effacement de traits** : comptés correctement, et `encre_pct` cohérent.
-- [ ] **Page écrite ajoutée / supprimée** : classé **important**.
-- [ ] **Page vide ajoutée** : comptée comme **changement**, classée **mineur** (rien d'écrit).
-- [ ] **Recolorier / déplacer un trait** (même UUID, contenu différent) : **ignoré**, comme un
-      redimensionnement (angle mort assumé, décision 1). Une note où l'on ne fait que ça reste
-      « aucun changement ».
-- [ ] **PDF ou image importé / retiré** : classé **important**, compté à part des traits.
-- [ ] **Texte tapé** modifié : compté dès la 2ᵉ sauvegarde.
-- [ ] **Note inchangée** : **aucun**, et sauvegarde non recréée.
-- [ ] **Reprise après sauvegarde interrompue** : pas de doublon.
-
-Règle d'or : une mesure qui transforme un simple redimensionnement en « changement » est un
-**régression**, pas une amélioration. Vérifier sur les données avant de coder (cf. ce doc).
+Les cas ci-dessus sont testés dans `tests/test_snotes.py`. Une évolution de la mesure ne doit
+jamais faire passer un simple redimensionnement pour un changement.
